@@ -33,6 +33,12 @@ button:disabled{opacity:.5}.hint{font-size:13px}.result{white-space:pre-wrap;ove
 <form id="f"><input id="url" type="url" placeholder="https://example.com/mod.pk3" required>
 <button id="go">Анализировать PK3</button></form>
 <p class="hint warn">Ограничение: до 100 МБ на архив. Не вставляй приватные ссылки, токены или ссылки на неизвестные файлы.</p>
+<hr style="border:0;border-top:1px solid #2a3a4d;margin:24px 0">
+<h2>Автопоиск PK3 на GitHub</h2>
+<p>Введи название игры или мода. Сервис найдёт публичные репозитории и проверит их список файлов на расширение .pk3.</p>
+<form id="searchForm"><input id="query" type="text" value="RealRTCW" placeholder="Например: RealRTCW" required>
+<button id="searchBtn" type="submit">Найти PK3</button></form>
+<div id="searchOut" class="result" hidden></div>
 <div id="out" class="result" hidden></div></div></main>
 <script>
 const f=document.querySelector('#f'),out=document.querySelector('#out'),go=document.querySelector('#go');
@@ -41,6 +47,12 @@ try{const r=await fetch('/analyze',{method:'POST',headers:{'Content-Type':'appli
 const data=await r.json();out.textContent=data.report||data.error||'Неизвестный ответ сервера';}
 catch(err){out.textContent='Ошибка соединения: '+err.message;}
 finally{go.disabled=false;go.textContent='Анализировать PK3';}});
+const sf=document.querySelector('#searchForm'),so=document.querySelector('#searchOut'),sb=document.querySelector('#searchBtn');
+sf.addEventListener('submit',async e=>{e.preventDefault();sb.disabled=true;sb.textContent='Ищу…';so.hidden=false;so.textContent='Ищу публичные репозитории и проверяю файлы…';
+try{const r=await fetch('/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:document.querySelector('#query').value})});
+const d=await r.json();so.textContent=d.report||d.error||'Нет результатов';}
+catch(err){so.textContent='Ошибка соединения: '+err.message;}
+finally{sb.disabled=false;sb.textContent='Найти PK3';}});
 </script></body></html>"""
 
 def public_host(host):
@@ -154,6 +166,53 @@ def analyze(data, source):
     lines += ["","Важно: совпадение пути указывает на возможное переопределение файла, но само по себе не доказывает несовместимость модов."]
     return "\n".join(lines)
 
+
+def github_json(url):
+    req=urllib.request.Request(url,headers={
+        "User-Agent":"RealRTCW-PK3-Analyzer/1.1",
+        "Accept":"application/vnd.github+json",
+        "X-GitHub-Api-Version":"2022-11-28"
+    })
+    with urllib.request.urlopen(req,timeout=15) as response:
+        return json.loads(response.read(8*1024*1024).decode("utf-8"))
+
+def search_github_pk3(query):
+    query=(query or "").strip()[:80]
+    if len(query)<3:
+        raise ValueError("Введи минимум 3 символа, например RealRTCW.")
+    encoded=urllib.parse.quote(query+" in:name,description")
+    data=github_json("https://api.github.com/search/repositories?q="+encoded+"&sort=stars&order=desc&per_page=5")
+    repos=data.get("items",[])
+    if not repos:
+        return "GitHub не нашёл публичных репозиториев по этому запросу. Попробуй другое название."
+    lines=["АВТОПОИСК PK3 НА GITHUB",f"Запрос: {query}",f"Проверено репозиториев: {len(repos)}","" ]
+    found=0
+    for repo in repos:
+        full=repo.get("full_name","")
+        branch=repo.get("default_branch") or "main"
+        lines.append(f"РЕПОЗИТОРИЙ: {full} (★ {repo.get('stargazers_count',0)})")
+        try:
+            api="https://api.github.com/repos/"+urllib.parse.quote(full,safe="/")+"/git/trees/"+urllib.parse.quote(branch,safe="")+"?recursive=1"
+            tree=github_json(api)
+            pk3=[x for x in tree.get("tree",[]) if x.get("type")=="blob" and x.get("path","").lower().endswith(".pk3")]
+            if not pk3:
+                lines.append("• PK3 не найден в доступной части дерева файлов.")
+            for item in pk3[:15]:
+                path=item.get("path","")
+                raw="https://raw.githubusercontent.com/"+full+"/"+urllib.parse.quote(branch,safe="")+"/"+urllib.parse.quote(path,safe="/")
+                lines.append("• "+path)
+                lines.append("  Прямая ссылка: "+raw)
+                found+=1
+            if tree.get("truncated"):
+                lines.append("• ВНИМАНИЕ: GitHub усёк дерево; часть файлов могла не попасть в проверку.")
+        except Exception as exc:
+            lines.append("• Ошибка проверки дерева: "+str(exc))
+        lines.append("")
+    lines.append(f"Всего найдено PK3: {found}")
+    lines.append("Скопируй прямую HTTPS-ссылку найденного файла в поле анализа выше.")
+    lines.append("Ограничения: поиск проверяет до 5 публичных репозиториев; GitHub ограничивает частоту запросов. Это не полный поиск по всему GitHub.")
+    return "\n".join(lines)
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, obj):
         raw=json.dumps(obj,ensure_ascii=False).encode()
@@ -168,15 +227,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(len(b))); self.send_header("X-Content-Type-Options","nosniff")
         self.end_headers(); self.wfile.write(b)
     def do_POST(self):
-        if self.path!="/analyze": self.send_error(404); return
+        if self.path not in ("/analyze","/search"): self.send_error(404); return
         try:
             n=int(self.headers.get("Content-Length","0"))
             if n>10000: raise ValueError("Слишком большой запрос.")
             payload=json.loads(self.rfile.read(n))
-            url=payload.get("url","")
-            data,final=fetch_url(url)
-            report=analyze(data,final)
-            self.send_json(200,{"report":report})
+            if self.path=="/search":
+                report=search_github_pk3(payload.get("query",""))
+                self.send_json(200,{"report":report})
+            else:
+                url=payload.get("url","")
+                data,final=fetch_url(url)
+                report=analyze(data,final)
+                self.send_json(200,{"report":report})
         except Exception as e:
             self.send_json(400,{"error":"Ошибка: "+str(e)})
     def log_message(self, fmt, *args):
