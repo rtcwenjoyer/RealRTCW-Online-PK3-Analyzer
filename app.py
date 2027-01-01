@@ -106,30 +106,56 @@ def scan_repo_for_pk3(owner, repo, branch, max_dirs=100):
 
 def search_github_pk3(query):
     terms = [query.strip()] if query.strip() else []
-    # Related search phrases widen results without requiring the user to retry manually.
     for term in ("RTCW", "Return to Castle Wolfenstein", "Wolfenstein"):
         if term.lower() not in [x.lower() for x in terms]:
             terms.append(term)
 
-    repos, repo_seen = [], set()
+    repos, repo_seen, search_errors = [], set(), []
+    # Search repository metadata. Keep API errors visible instead of silently returning zero.
     for term in terms:
         q = urllib.parse.quote(f"{term} in:name,description")
+        url = f"{GITHUB_API}/search/repositories?q={q}&sort=stars&order=desc&per_page=10"
         try:
-            result = github_json(f"{GITHUB_API}/search/repositories?q={q}&sort=stars&order=desc&per_page=10")
+            result = github_json(url)
             for repo in result.get("items", []):
                 full = repo.get("full_name")
                 if full and full.lower() not in repo_seen:
                     repo_seen.add(full.lower())
                     repos.append(repo)
-        except Exception:
-            continue
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            search_errors.append(f"{term}: HTTP {exc.code} {exc.reason}. {body}")
+        except Exception as exc:
+            search_errors.append(f"{term}: {type(exc).__name__}: {exc}")
+
+    # Always try the primary RealRTCW repository directly, even if repository search fails.
+    if "wolfetplayer/realrtcw" not in repo_seen:
+        try:
+            direct = github_json(f"{GITHUB_API}/repos/wolfetplayer/RealRTCW")
+            repos.append(direct)
+            repo_seen.add("wolfetplayer/realrtcw")
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            search_errors.append(f"Прямая проверка wolfetplayer/RealRTCW: HTTP {exc.code}. {body}")
+        except Exception as exc:
+            search_errors.append(f"Прямая проверка wolfetplayer/RealRTCW: {type(exc).__name__}: {exc}")
+
+    repos.sort(key=lambda r: (0 if r.get("full_name","").lower() == "wolfetplayer/realrtcw" else 1,
+                              -(r.get("stargazers_count") or 0)))
 
     found_all, checked_repos, notes = [], 0, []
-    # Prioritize the known RealRTCW repository, if returned by GitHub.
-    repos.sort(key=lambda r: (0 if r.get("full_name","").lower() == "wolfetplayer/realrtcw" else 1,
-                             -(r.get("stargazers_count") or 0)))
     for repo in repos[:12]:
         full = repo.get("full_name", "unknown/unknown")
+        if "/" not in full:
+            continue
         owner, name = full.split("/", 1)
         branch = repo.get("default_branch") or "main"
         try:
@@ -144,11 +170,18 @@ def search_github_pk3(query):
                 notes.append(f"РЕПОЗИТОРИЙ: {full} — проверено папок: {dirs}, ошибок API: {errors}, PK3 не найден.")
             else:
                 notes.append(f"РЕПОЗИТОРИЙ: {full} — PK3 не найден (проверено папок: {dirs}).")
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            checked_repos += 1
+            notes.append(f"РЕПОЗИТОРИЙ: {full} — HTTP {exc.code}: {body}")
         except Exception as exc:
             checked_repos += 1
-            notes.append(f"РЕПОЗИТОРИЙ: {full} — ошибка: {exc}")
+            notes.append(f"РЕПОЗИТОРИЙ: {full} — {type(exc).__name__}: {exc}")
 
-    # De-duplicate by download URL.
     unique, urls = [], set()
     for item in found_all:
         url = item.get("url")
@@ -156,8 +189,11 @@ def search_github_pk3(query):
             urls.add(url)
             unique.append(item)
 
-    lines = [f"АВТОПОИСК PK3 НА GITHUB\nЗапрос: {query}\nПроверено репозиториев: {checked_repos}\n"]
+    lines = [f"АВТОПОИСК PK3 НА GITHUB\nЗапрос: {query}\nНайдено репозиториев: {len(repos)}\nПроверено репозиториев: {checked_repos}\n"]
     lines.extend(notes or ["GitHub не вернул подходящих репозиториев."])
+    if search_errors:
+        lines.append("\nОШИБКИ ПОИСКА GITHUB:")
+        lines.extend("• " + err for err in search_errors[:8])
     lines.append(f"\nВсего найдено PK3: {len(unique)}")
     for item in unique:
         size = item.get("size", 0)
@@ -298,7 +334,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(404, {"error": "Неизвестный адрес."})
         except urllib.error.HTTPError as exc:
-            message = f"GitHub/сервер вернул HTTP {exc.code}: {exc.reason}"
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:700]
+            except Exception:
+                detail = ""
+            message = f"GitHub/сервер вернул HTTP {exc.code}: {exc.reason}. {detail}"
             self.send_json(502, {"error": message})
         except Exception as exc:
             self.send_json(400, {"error": f"Ошибка: {exc}"})
