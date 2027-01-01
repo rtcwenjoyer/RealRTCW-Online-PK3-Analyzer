@@ -9,8 +9,6 @@ API = "https://api.github.com"
 UA = "RealRTCW-Resource-Finder/2.1"
 CACHE_TTL = 15 * 60
 MAX_RESULTS = 250
-
-# Known public repositories — no GitHub repository-search endpoint is used.
 REPOSITORIES = [
     ("wolfetplayer", "RealRTCW", "RealRTCW"),
     ("iortcw", "iortcw", "ioRTCW engine"),
@@ -19,17 +17,15 @@ REPOSITORIES = [
     ("id-Software", "Enemy-Territory", "Enemy Territory source"),
     ("etlegacy", "etlegacy", "ET:Legacy engine and assets"),
 ]
-
 SOURCE_EXTS = {".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".inl", ".asm", ".s"}
 GRAPHICS_EXTS = {".glsl", ".vert", ".frag", ".geom", ".tesc", ".tese", ".shader", ".material",
                  ".tga", ".dds", ".png", ".jpg", ".jpeg", ".ktx"}
 MODEL_EXTS = {".md3", ".mdc", ".mdr", ".md5mesh", ".md5anim", ".obj", ".ase", ".bsp", ".map", ".aas"}
 ARCHIVE_EXTS = {".pk3", ".zip"}
 ALLOWED = SOURCE_EXTS | GRAPHICS_EXTS | MODEL_EXTS | ARCHIVE_EXTS
-
 LABELS = {
- "source":"Исходники", "graphics":"Графика / шейдеры",
- "models":"Модели / карты", "archives":"PK3 / архивы"
+    "source": "Исходники", "graphics": "Графика / шейдеры",
+    "models": "Модели / карты", "archives": "PK3 / архивы"
 }
 CACHE = {}
 CACHE_LOCK = threading.Lock()
@@ -59,20 +55,40 @@ button:disabled{opacity:.5}.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:12px
 <button type="button" class="tab" data-kind="archives">PK3 и архивы</button>
 </div><input type="hidden" name="kind" value="all">
 <button id="go">Проверить репозитории</button>
-</form><pre id="out">Выбери категорию и нажми «Проверить репозитории».</pre></section>
+</form>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
+<button type="button" id="copy" disabled>📋 Скопировать результаты</button>
+<span id="copyStatus" class="muted" aria-live="polite"></span>
+</div>
+<pre id="out">Выбери категорию и нажми «Проверить репозитории».</pre></section>
 <section><h2>Как работает поиск</h2>
 <p class="muted">Проверяются напрямую RealRTCW, ioRTCW, RTCW-SP, RTCW-MP, Enemy Territory и ET:Legacy. Результаты кэшируются на 15 минут. При ограничении GitHub сайт остановится и покажет причину, а не будет отправлять повторные запросы.</p>
 </section></main>
 <script>
 const form=document.getElementById('f'),out=document.getElementById('out'),go=document.getElementById('go');
+const copy=document.getElementById('copy'),copyStatus=document.getElementById('copyStatus');
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));b.classList.add('active');
  form.elements.kind.value=b.dataset.kind;
 });
-form.onsubmit=async e=>{e.preventDefault();go.disabled=true;out.textContent='Проверяю известные репозитории GitHub…';
+form.onsubmit=async e=>{e.preventDefault();go.disabled=true;copy.disabled=true;copyStatus.textContent='';out.textContent='Проверяю известные репозитории GitHub…';
  try{let r=await fetch('/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form).entries()))});
- let j=await r.json();out.textContent=j.text||j.error||'Пустой ответ';}
- catch(x){out.textContent='Ошибка соединения: '+x;}finally{go.disabled=false;}};
+ let j=await r.json();out.textContent=j.text||j.error||'Пустой ответ';copy.disabled=!out.textContent.trim();}
+ catch(x){out.textContent='Ошибка соединения: '+x;copy.disabled=false;}
+ finally{go.disabled=false;}};
+copy.onclick=async()=>{
+ const text=out.textContent;
+ try{
+  if(navigator.clipboard && window.isSecureContext){await navigator.clipboard.writeText(text);}
+  else{
+   const area=document.createElement('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';
+   document.body.appendChild(area);area.select();
+   const ok=document.execCommand('copy');area.remove();
+   if(!ok)throw new Error('Копирование не поддерживается браузером');
+  }
+  copyStatus.textContent='Скопировано!';
+ }catch(err){copyStatus.textContent='Не удалось скопировать. Выдели текст результатов вручную.';}
+};
 </script></body></html>"""
 
 class GitHubError(Exception):
@@ -99,7 +115,6 @@ def api_get(url):
         try: retry=int(e.headers.get("Retry-After","0"))
         except: pass
         if e.code in (403,429):
-            # If GitHub does not provide Retry-After, wait five minutes before retrying.
             wait=max(retry,300)
             with RATE_LOCK: RATE_LIMIT_UNTIL=time.time()+wait
             raise GitHubError(e.code,body,wait)
@@ -126,7 +141,6 @@ def run_search(query,kind):
         cached=CACHE.get(cache_key)
         if cached and now-cached[0]<CACHE_TTL:
             return cached[1]+"\n\n(Результат из кэша; повторный запрос к GitHub не выполнялся.)"
-
     results=[]; lines=[]; checked=0; errors=[]; truncated=[]
     for owner,repo,description in REPOSITORIES:
         full=f"{owner}/{repo}"
@@ -141,23 +155,18 @@ def run_search(query,kind):
                 path=item.get("path","")
                 cat=classify(path)
                 if not cat or (kind!="all" and cat!=kind):continue
-                # Query is used as a relevance hint; known source repos are still checked.
                 if query.lower() not in ("", "all", "realrtcw", "rtcw", "wolfenstein"):
                     hay=(full+" "+path+" "+description).lower()
                     if query.lower() not in hay:continue
-                url=item.get("url")
                 html_url=f"https://github.com/{owner}/{repo}/blob/{urllib.parse.quote(meta.get('default_branch') or 'master',safe='')}/{urllib.parse.quote(path,safe='/')}"
                 results.append((cat,full,path,item.get("size",0),html_url))
                 count+=1
             lines.append(f"• {full} — найдено: {count} файлов")
         except GitHubError as e:
             errors.append(f"{full}: GitHub HTTP {e.status}: {e.message}")
-            if e.status in (403,429):
-                # Stop immediately; do not hammer the API.
-                break
+            if e.status in (403,429):break
         except Exception as e:
             errors.append(f"{full}: {type(e).__name__}: {e}")
-
     order={"source":0,"graphics":1,"models":2,"archives":3}
     results.sort(key=lambda x:(order[x[0]],x[1].lower(),x[2].lower()))
     title=[f"ПОИСК ФАЙЛОВ REALRTCW / RTCW 2.1",f"Запрос: {query}",f"Категория: {kind}",f"Проверено репозиториев: {checked} из {len(REPOSITORIES)}",""]
@@ -174,7 +183,6 @@ def run_search(query,kind):
     if errors and any("HTTP 403" in x or "HTTP 429" in x for x in errors):
         title.append("\nGitHub временно ограничил запросы. Не нажимай поиск повторно; подожди паузу, указанную в сообщении.")
     output="\n".join(title)
-    # Cache successful result or rate-limit response to avoid repeat calls.
     with CACHE_LOCK:CACHE[cache_key]=(time.time(),output)
     return output
 
