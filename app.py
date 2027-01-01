@@ -1,351 +1,234 @@
 #!/usr/bin/env python3
-"""RealRTCW Online PK3 Analyzer — improved GitHub search edition."""
-import hashlib
-import ipaddress
-import json
-import os
-import socket
-import urllib.parse
-import urllib.request
-import urllib.error
-import zipfile
-import io
-import html
+"""RealRTCW Project Resource Finder: source code, shaders, models, textures and PK3."""
+import json, os, urllib.parse, urllib.request, urllib.error, socket, ipaddress
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "8080"))
-MAX_BYTES = 100 * 1024 * 1024
-MAX_FILES = 30000
-GITHUB_API = "https://api.github.com"
-USER_AGENT = "RealRTCW-PK3-Analyzer/1.2"
+API = "https://api.github.com"
+UA = "RealRTCW-Project-Resource-Finder/2.0"
+MAX_REPOS = 12
+MAX_DIRS_PER_REPO = 120
 
 PAGE = r"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RealRTCW PK3 Analyzer</title>
+<title>RealRTCW Project Resource Finder</title>
 <style>
-:root{color-scheme:dark}body{font-family:Arial,sans-serif;background:#10151d;color:#e8edf5;margin:0;padding:22px}
-main{max-width:900px;margin:auto}h1{color:#8ec5ff}section{background:#1a2431;border:1px solid #304155;border-radius:12px;padding:18px;margin:16px 0}
-input{box-sizing:border-box;width:100%;padding:12px;border-radius:7px;border:1px solid #52657c;background:#0e1722;color:white;margin:8px 0}
-button{padding:11px 16px;border:0;border-radius:7px;background:#2878c7;color:white;font-weight:bold;cursor:pointer}
-button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0c121a;padding:14px;border-radius:8px}
-.small{color:#aab8c8;font-size:13px}a{color:#8ec5ff;overflow-wrap:anywhere}
+*{box-sizing:border-box}body{margin:0;padding:22px;background:#0d1420;color:#e8eef7;font:15px Arial,sans-serif}
+main{max-width:1000px;margin:auto}h1{color:#8ecbff;margin-bottom:5px}.muted{color:#aab8ca}
+section{background:#172333;border:1px solid #30445c;border-radius:13px;padding:18px;margin:17px 0}
+input{width:100%;padding:13px;border:1px solid #52677f;border-radius:8px;background:#0b1420;color:white;margin:8px 0}
+button{border:0;border-radius:8px;padding:12px 17px;background:#287bc5;color:white;font-weight:bold;cursor:pointer}
+button:disabled{opacity:.55}.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.tab{background:#26384d}.tab.active{background:#287bc5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0a111a;padding:14px;border-radius:9px;min-height:100px}
+a{color:#8ecbff;overflow-wrap:anywhere}.hint{font-size:13px;color:#aab8ca;line-height:1.5}
 </style></head><body><main>
-<h1>RealRTCW PK3 Analyzer</h1>
-<p class="small">Анализатор архивов PK3 и поиск публичных PK3-файлов на GitHub.</p>
-<section><h2>Автопоиск PK3 на GitHub</h2>
-<form id="searchForm"><input name="query" value="RealRTCW" placeholder="Например: RealRTCW, RTCW, Wolfenstein" required>
-<button id="searchBtn">Найти PK3</button></form><pre id="searchResult">Введите запрос и нажмите «Найти PK3».</pre></section>
-<section><h2>Анализ PK3 по прямой ссылке</h2>
-<form id="analyzeForm"><input name="url" type="url" placeholder="https://.../file.pk3" required>
-<button id="analyzeBtn">Анализировать PK3</button></form><pre id="analyzeResult">Вставьте прямую HTTPS-ссылку на PK3.</pre></section>
-<p class="small">Поиск использует публичный GitHub API. Доступность файлов зависит от настроек репозитория и ограничений GitHub.</p>
+<h1>RealRTCW Project Resource Finder</h1>
+<p class="muted">Поиск исходников движка и игровых ресурсов в публичных GitHub-репозиториях.</p>
+<section>
+<h2>Поиск файлов проекта</h2>
+<form id="searchForm">
+<input name="query" value="RealRTCW" placeholder="RealRTCW, ioRTCW, RTCW..." required>
+<div class="tabs" id="tabs">
+<button type="button" class="tab active" data-kind="all">Всё</button>
+<button type="button" class="tab" data-kind="source">Исходники</button>
+<button type="button" class="tab" data-kind="graphics">Графика и шейдеры</button>
+<button type="button" class="tab" data-kind="models">Модели и карты</button>
+<button type="button" class="tab" data-kind="archives">PK3 и архивы</button>
+</div>
+<input type="hidden" name="kind" id="kind" value="all">
+<button id="searchBtn">Найти файлы</button>
+</form>
+<pre id="result">Выбери категорию и нажми «Найти файлы».</pre>
+</section>
+<section>
+<h2>Что именно ищет сайт</h2>
+<p class="hint"><b>Исходники:</b> C, C++, заголовки и скрипты. <b>Графика:</b> GLSL, shader, материалы, изображения текстур. <b>Модели и карты:</b> MD3, MDC, MD5, BSP. <b>Архивы:</b> PK3.</p>
+<p class="hint">Поиск идёт по публичным репозиториям GitHub, связанным с RTCW/RealRTCW/ioRTCW. Это не полный поиск по всему GitHub. Файлы не скачиваются на сервер — показываются ссылки на GitHub.</p>
+</section>
 </main><script>
-async function send(form, endpoint, output, button){
- const fd=new FormData(form); const data=Object.fromEntries(fd.entries());
- output.textContent="Выполняется запрос…"; button.disabled=true;
- try{const r=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
- const j=await r.json(); output.textContent=j.text||j.error||"Нет результата";}
- catch(e){output.textContent="Ошибка соединения: "+e}
- finally{button.disabled=false}
-}
-const sf=document.getElementById("searchForm");
-sf.addEventListener("submit",e=>{e.preventDefault();send(sf,"/search",document.getElementById("searchResult"),document.getElementById("searchBtn"))});
-const af=document.getElementById("analyzeForm");
-af.addEventListener("submit",e=>{e.preventDefault();send(af,"/analyze",document.getElementById("analyzeResult"),document.getElementById("analyzeBtn"))});
+let kind="all";
+document.querySelectorAll(".tab").forEach(b=>b.addEventListener("click",()=>{
+ document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));
+ b.classList.add("active");kind=b.dataset.kind;document.getElementById("kind").value=kind;
+}));
+const form=document.getElementById("searchForm"),btn=document.getElementById("searchBtn"),out=document.getElementById("result");
+form.addEventListener("submit",async e=>{
+ e.preventDefault();btn.disabled=true;out.textContent="Ищу репозитории и файлы… Это может занять до минуты.";
+ try{
+  const body=Object.fromEntries(new FormData(form).entries());
+  const r=await fetch("/search",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json();out.textContent=j.text||j.error||"Пустой ответ";
+ }catch(err){out.textContent="Ошибка соединения: "+err}
+ finally{btn.disabled=false}
+});
 </script></body></html>"""
 
-def github_json(url):
-    req = urllib.request.Request(url, headers={
-        "Accept": "application/vnd.github+json",
-        "User-Agent": USER_AGENT,
-        "X-GitHub-Api-Version": "2022-11-28",
-    })
-    with urllib.request.urlopen(req, timeout=25) as response:
-        return json.loads(response.read().decode("utf-8"))
+SOURCE = {
+ ".c":"C", ".h":"C/C++ headers", ".cpp":"C++", ".hpp":"C++ headers",
+ ".cc":"C++", ".cxx":"C++", ".inl":"C++ include", ".asm":"Assembly",
+ ".s":"Assembly", ".py":"Python", ".java":"Java", ".kt":"Kotlin"
+}
+GRAPHICS = {
+ ".glsl":"GLSL shader", ".vert":"Vertex shader", ".frag":"Fragment shader",
+ ".geom":"Geometry shader", ".tesc":"Tessellation shader", ".tese":"Tessellation shader",
+ ".shader":"id Tech shader script", ".material":"Material definition",
+ ".tga":"Texture/image", ".dds":"Texture/image", ".png":"Texture/image",
+ ".jpg":"Texture/image", ".jpeg":"Texture/image", ".ktx":"Texture/image"
+}
+MODELS = {
+ ".md3":"MD3 model", ".mdc":"MDC model", ".mdr":"MDR model",
+ ".md5mesh":"MD5 model", ".md5anim":"MD5 animation", ".obj":"OBJ model",
+ ".ase":"ASE model", ".bsp":"BSP map", ".map":"Map source", ".aas":"Navigation data"
+}
+ARCHIVES = {".pk3":"PK3 game archive", ".zip":"ZIP archive"}
+ALL_EXTS = set(SOURCE)|set(GRAPHICS)|set(MODELS)|set(ARCHIVES)
+CATEGORY = {"source":set(SOURCE),"graphics":set(GRAPHICS),"models":set(MODELS),"archives":set(ARCHIVES)}
 
-def repo_default_branch(owner, repo):
-    data = github_json(f"{GITHUB_API}/repos/{owner}/{repo}")
-    return data.get("default_branch") or "main"
+def api_get(url):
+    req=urllib.request.Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":UA,"X-GitHub-Api-Version":"2022-11-28"})
+    with urllib.request.urlopen(req,timeout=22) as r:
+        return json.loads(r.read().decode("utf-8"))
 
-def scan_repo_for_pk3(owner, repo, branch, max_dirs=100):
-    """Walk directories with Contents API; avoids oversized recursive git-tree responses."""
-    base = f"{GITHUB_API}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/contents"
-    queue = deque([""])
-    found, checked, errors = [], 0, 0
-    seen = set()
-    while queue and checked < max_dirs:
-        current = queue.popleft()
-        if current in seen:
-            continue
-        seen.add(current)
-        path_part = urllib.parse.quote(current, safe="/")
-        url = f"{base}/{path_part}?ref={urllib.parse.quote(branch, safe='')}"
-        try:
-            data = github_json(url)
-            checked += 1
-            if not isinstance(data, list):
-                continue
-            for item in data:
-                path = item.get("path", "")
-                kind = item.get("type")
-                if kind == "dir":
-                    queue.append(path)
-                elif kind == "file" and path.lower().endswith(".pk3"):
-                    found.append({
-                        "path": path,
-                        "url": item.get("download_url") or
-                               f"https://raw.githubusercontent.com/{owner}/{repo}/{urllib.parse.quote(branch, safe='')}/{urllib.parse.quote(path, safe='/')}",
-                        "size": item.get("size", 0),
-                    })
-        except Exception:
-            errors += 1
-            checked += 1
-    return found, checked, errors
+def repo_search(query):
+    q=urllib.parse.quote(query)
+    return api_get(f"{API}/search/repositories?q={q}&sort=stars&order=desc&per_page=20")
 
-def search_github_pk3(query):
-    terms = [query.strip()] if query.strip() else []
-    for term in ("RTCW", "Return to Castle Wolfenstein", "Wolfenstein"):
-        if term.lower() not in [x.lower() for x in terms]:
-            terms.append(term)
-
-    repos, repo_seen, search_errors = [], set(), []
-    # Search repository metadata. Keep API errors visible instead of silently returning zero.
-    for term in terms:
-        q = urllib.parse.quote(f"{term} in:name,description")
-        url = f"{GITHUB_API}/search/repositories?q={q}&sort=stars&order=desc&per_page=10"
-        try:
-            result = github_json(url)
-            for repo in result.get("items", []):
-                full = repo.get("full_name")
-                if full and full.lower() not in repo_seen:
-                    repo_seen.add(full.lower())
-                    repos.append(repo)
-        except urllib.error.HTTPError as exc:
-            body = ""
-            try:
-                body = exc.read().decode("utf-8", "replace")[:500]
-            except Exception:
-                pass
-            search_errors.append(f"{term}: HTTP {exc.code} {exc.reason}. {body}")
-        except Exception as exc:
-            search_errors.append(f"{term}: {type(exc).__name__}: {exc}")
-
-    # Always try the primary RealRTCW repository directly, even if repository search fails.
-    if "wolfetplayer/realrtcw" not in repo_seen:
-        try:
-            direct = github_json(f"{GITHUB_API}/repos/wolfetplayer/RealRTCW")
-            repos.append(direct)
-            repo_seen.add("wolfetplayer/realrtcw")
-        except urllib.error.HTTPError as exc:
-            body = ""
-            try:
-                body = exc.read().decode("utf-8", "replace")[:500]
-            except Exception:
-                pass
-            search_errors.append(f"Прямая проверка wolfetplayer/RealRTCW: HTTP {exc.code}. {body}")
-        except Exception as exc:
-            search_errors.append(f"Прямая проверка wolfetplayer/RealRTCW: {type(exc).__name__}: {exc}")
-
-    repos.sort(key=lambda r: (0 if r.get("full_name","").lower() == "wolfetplayer/realrtcw" else 1,
-                              -(r.get("stargazers_count") or 0)))
-
-    found_all, checked_repos, notes = [], 0, []
-    for repo in repos[:12]:
-        full = repo.get("full_name", "unknown/unknown")
-        if "/" not in full:
-            continue
-        owner, name = full.split("/", 1)
-        branch = repo.get("default_branch") or "main"
-        try:
-            items, dirs, errors = scan_repo_for_pk3(owner, name, branch, max_dirs=100)
-            checked_repos += 1
-            if items:
-                notes.append(f"РЕПОЗИТОРИЙ: {full} (★ {repo.get('stargazers_count', 0)})")
-                for item in items:
-                    item["repo"] = full
-                    found_all.append(item)
-            elif errors:
-                notes.append(f"РЕПОЗИТОРИЙ: {full} — проверено папок: {dirs}, ошибок API: {errors}, PK3 не найден.")
-            else:
-                notes.append(f"РЕПОЗИТОРИЙ: {full} — PK3 не найден (проверено папок: {dirs}).")
-        except urllib.error.HTTPError as exc:
-            body = ""
-            try:
-                body = exc.read().decode("utf-8", "replace")[:500]
-            except Exception:
-                pass
-            checked_repos += 1
-            notes.append(f"РЕПОЗИТОРИЙ: {full} — HTTP {exc.code}: {body}")
-        except Exception as exc:
-            checked_repos += 1
-            notes.append(f"РЕПОЗИТОРИЙ: {full} — {type(exc).__name__}: {exc}")
-
-    unique, urls = [], set()
-    for item in found_all:
-        url = item.get("url")
-        if url and url not in urls:
-            urls.add(url)
-            unique.append(item)
-
-    lines = [f"АВТОПОИСК PK3 НА GITHUB\nЗапрос: {query}\nНайдено репозиториев: {len(repos)}\nПроверено репозиториев: {checked_repos}\n"]
-    lines.extend(notes or ["GitHub не вернул подходящих репозиториев."])
-    if search_errors:
-        lines.append("\nОШИБКИ ПОИСКА GITHUB:")
-        lines.extend("• " + err for err in search_errors[:8])
-    lines.append(f"\nВсего найдено PK3: {len(unique)}")
-    for item in unique:
-        size = item.get("size", 0)
-        lines.append(f"\n• {item['repo']} / {item['path']} ({size:,} байт)\n  Прямая ссылка: {item['url']}")
-    lines.append("\nПримечание: поиск охватывает найденные публичные репозитории и ограниченное число папок в каждом; это не полный поиск по всему GitHub.")
-    return "\n".join(lines)
-
-def is_public_https_url(url):
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError("Разрешены только прямые HTTPS-ссылки.")
-    host = parsed.hostname
-    if host.lower() not in ("github.com", "raw.githubusercontent.com", "objects.githubusercontent.com",
-                            "githubusercontent.com", "release-assets.githubusercontent.com"):
-        # Allow other HTTPS hosts, but reject private/reserved IP resolutions.
+def get_repo_tree(owner,repo,branch):
+    # Fast path: recursive tree. GitHub may mark huge trees as truncated.
+    url=f"{API}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/git/trees/{urllib.parse.quote(branch)}?recursive=1"
+    try:
+        data=api_get(url)
+        if not data.get("truncated"):
+            return data.get("tree",[]), False, []
+    except Exception:
         pass
-    try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if not ip.is_global:
-                raise ValueError("Ссылка ведёт на непубличный адрес; запрос заблокирован.")
-    except socket.gaierror:
-        raise ValueError("Не удалось определить адрес сервера.")
-    return url
-
-def download_pk3(url):
-    url = is_public_https_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=45) as response:
-        final = response.geturl()
-        is_public_https_url(final)
-        data = response.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise ValueError(f"Файл превышает лимит {MAX_BYTES // (1024*1024)} МБ.")
-    return data
-
-def analyze_pk3(data):
-    try:
-        archive = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile:
-        raise ValueError("Файл не является корректным ZIP/PK3-архивом.")
-    infos = archive.infolist()
-    if len(infos) > MAX_FILES:
-        raise ValueError(f"В архиве слишком много файлов (лимит {MAX_FILES}).")
-    categories = {"Текстуры": 0, "Модели": 0, "Звуки": 0, "Карты": 0,
-                  "Скрипты/шейдеры": 0, "Меню/интерфейс": 0, "Прочее": 0}
-    hashes, duplicates, paths = {}, [], {}
-    total_uncompressed = 0
-    for info in infos:
-        if info.is_dir():
-            continue
-        name = info.filename
-        low = name.lower()
-        total_uncompressed += info.file_size
-        ext = os.path.splitext(low)[1]
-        if ext in (".tga", ".jpg", ".jpeg", ".png", ".dds", ".ktx"):
-            categories["Текстуры"] += 1
-        elif ext in (".md3", ".mdc", ".mdr", ".md5mesh", ".md5anim", ".obj"):
-            categories["Модели"] += 1
-        elif ext in (".wav", ".ogg", ".mp3"):
-            categories["Звуки"] += 1
-        elif ext in (".bsp", ".aas"):
-            categories["Карты"] += 1
-        elif ext in (".shader", ".cfg", ".script", ".arena", ".bot"):
-            categories["Скрипты/шейдеры"] += 1
-        elif any(x in low for x in ("menu", "ui/", "interface")) or ext in (".menu", ".roq"):
-            categories["Меню/интерфейс"] += 1
-        else:
-            categories["Прочее"] += 1
+    # Fallback: walk directory contents, which avoids one huge tree response.
+    root=f"{API}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/contents"
+    todo=deque([""]); seen=set(); entries=[]; errors=[]; count=0
+    while todo and count<MAX_DIRS_PER_REPO:
+        path=todo.popleft()
+        if path in seen: continue
+        seen.add(path)
+        encoded=urllib.parse.quote(path,safe="/")
+        url=(f"{root}/{encoded}?ref={urllib.parse.quote(branch)}" if path else f"{root}?ref={urllib.parse.quote(branch)}")
         try:
-            content = archive.read(info)
-            digest = hashlib.sha256(content).hexdigest()
-            if digest in hashes:
-                duplicates.append((name, hashes[digest]))
-            else:
-                hashes[digest] = name
-            if low in paths and paths[low] != digest:
-                duplicates.append((name, f"тот же путь с другим содержимым: {paths[low]}"))
-            paths[low] = digest
-        except Exception:
-            pass
-    lines = ["АНАЛИЗ PK3 ЗАВЕРШЁН",
-             f"Файлов в архиве: {len([x for x in infos if not x.is_dir()])}",
-             f"Размер архива: {len(data):,} байт",
-             f"Суммарный распакованный размер: {total_uncompressed:,} байт",
-             "", "СОДЕРЖИМОЕ:"]
-    lines.extend(f"• {name}: {count}" for name, count in categories.items())
-    lines.append(f"\nСовпадающих файлов по SHA-256: {len(duplicates)}")
-    for a, b in duplicates[:30]:
-        lines.append(f"• {a} — совпадает с {b}")
+            items=api_get(url); count+=1
+            if not isinstance(items,list): continue
+            for item in items:
+                entries.append({"path":item.get("path",""),"type":item.get("type",""),"size":item.get("size",0),"html_url":item.get("html_url","")})
+                if item.get("type")=="dir": todo.append(item.get("path",""))
+        except Exception as e:
+            count+=1
+            if len(errors)<4: errors.append(f"{path or '/'}: {type(e).__name__}: {e}")
+    return entries, True, errors
+
+def kind_for(ext):
+    if ext in SOURCE:return "source",SOURCE[ext]
+    if ext in GRAPHICS:return "graphics",GRAPHICS[ext]
+    if ext in MODELS:return "models",MODELS[ext]
+    if ext in ARCHIVES:return "archives",ARCHIVES[ext]
+    return None,None
+
+def search_files(query,kind):
+    # Prioritize the repositories most relevant to the user's stated project.
+    searches=[
+      "RealRTCW in:name,description",
+      "ioRTCW in:name,description",
+      "RTCW in:name,description",
+      '"Return to Castle Wolfenstein" in:name,description'
+    ]
+    if query and query.lower() not in ("realrtcw","all"):
+        searches.insert(0,f"{query} in:name,description")
+    repos=[]; seen=set(); errors=[]
+    for q in searches:
+        try:
+            data=repo_search(q)
+            for repo in data.get("items",[]):
+                full=repo.get("full_name","")
+                if full and full.lower() not in seen:
+                    seen.add(full.lower());repos.append(repo)
+        except urllib.error.HTTPError as e:
+            try: detail=e.read().decode("utf-8","replace")[:300]
+            except: detail=str(e)
+            errors.append(f"Поиск «{q}»: HTTP {e.code}: {detail}")
+        except Exception as e: errors.append(f"Поиск «{q}»: {type(e).__name__}: {e}")
+    priority={"wolfetplayer/realrtcw":0,"iortcw/iortcw":1,"id-software/rtc w-sp":2}
+    repos.sort(key=lambda x:(0 if x.get("full_name","").lower() in ("wolfetplayer/realrtcw","iortcw/iortcw","id-software/rtc w-sp") else 1,-x.get("stargazers_count",0)))
+    selected=repos[:MAX_REPOS]
+    results=[]; repo_lines=[]
+    for repo in selected:
+        full=repo["full_name"]; owner,name=full.split("/",1); branch=repo.get("default_branch") or "main"
+        tree,fallback,walk_errors=get_repo_tree(owner,name,branch)
+        found=0
+        for item in tree:
+            if item.get("type")!="blob": continue
+            path=item.get("path",""); ext=os.path.splitext(path.lower())[1]
+            cat,label=kind_for(ext)
+            if not cat or (kind!="all" and cat!=kind): continue
+            # Exclude vendored dependency folders that swamp results.
+            low=path.lower()
+            if any(part in low for part in ("/.git/","/node_modules/","/vendor/")): continue
+            url=item.get("html_url") or f"https://github.com/{owner}/{name}/blob/{urllib.parse.quote(branch,safe='')}/{urllib.parse.quote(path,safe='/')}"
+            results.append({"repo":full,"path":path,"url":url,"category":cat,"label":label,"size":item.get("size",0)})
+            found+=1
+        status=f"{full}: найдено файлов — {found}"
+        if fallback: status+=" (обход папок)"
+        if walk_errors: status+=f"; ошибки обхода: {len(walk_errors)}"
+        repo_lines.append(status)
+    # Deduplicate exact repository/path pairs and cap output for readability.
+    unique=[]; known=set()
+    for x in results:
+        k=(x["repo"].lower(),x["path"].lower())
+        if k not in known: known.add(k);unique.append(x)
+    unique.sort(key=lambda x:(["source","graphics","models","archives"].index(x["category"]),x["repo"].lower(),x["path"].lower()))
+    lines=[f"ПОИСК ФАЙЛОВ REALRTCW / RTCW\nЗапрос: {query}\nКатегория: {kind}\nНайдено репозиториев: {len(repos)}; проверено: {len(selected)}\n"]
+    lines.extend(repo_lines or ["Подходящие публичные репозитории не найдены."])
+    if errors:
+        lines.append("\nОШИБКИ GITHUB API:")
+        lines.extend("• "+x for x in errors[:6])
+    lines.append(f"\nНайдено файлов: {len(unique)}")
+    if unique:
+        for x in unique[:180]:
+            lines.append(f"\n[{x['category'].upper()}] {x['label']}\n{x['repo']} / {x['path']} ({x['size']:,} байт)\n{x['url']}")
+        if len(unique)>180: lines.append(f"\nПоказаны первые 180 из {len(unique)} файлов.")
+    else:
+        lines.append("\nФайлы выбранной категории не найдены в проверенных репозиториях. Попробуй категорию «Всё» или другой запрос.")
+    lines.append("\nВажно: это поиск по публичным репозиториям GitHub, а не по закрытым репозиториям или всему интернету.")
     return "\n".join(lines)
 
 class Handler(BaseHTTPRequestHandler):
-    def send_json(self, status, payload):
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(raw)
-
+    def send_json(self,status,obj):
+        raw=json.dumps(obj,ensure_ascii=False).encode()
+        self.send_response(status);self.send_header("Content-Type","application/json; charset=utf-8")
+        self.send_header("Content-Length",str(len(raw)));self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(raw)
     def do_GET(self):
-        path = urllib.parse.urlparse(self.path).path
-        if path == "/favicon.ico":
-            self.send_response(204)
-            self.end_headers()
-            return
-        if path not in ("/", "/index.html"):
-            self.send_error(404, "Not Found")
-            return
-        raw = PAGE.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
+        path=urllib.parse.urlparse(self.path).path
+        if path=="/favicon.ico": self.send_response(204);self.end_headers();return
+        if path not in ("/","/index.html"): self.send_error(404);return
+        raw=PAGE.encode()
+        self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
+        self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
     def do_POST(self):
-        path = urllib.parse.urlparse(self.path).path
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 1024 * 1024:
-                raise ValueError("Некорректный размер запроса.")
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            if path == "/search":
-                query = str(payload.get("query", "")).strip()[:100]
-                if not query:
-                    raise ValueError("Введите поисковый запрос.")
-                self.send_json(200, {"text": search_github_pk3(query)})
-            elif path == "/analyze":
-                url = str(payload.get("url", "")).strip()
-                if not url:
-                    raise ValueError("Вставьте HTTPS-ссылку на PK3.")
-                data = download_pk3(url)
-                self.send_json(200, {"text": analyze_pk3(data)})
-            else:
-                self.send_json(404, {"error": "Неизвестный адрес."})
-        except urllib.error.HTTPError as exc:
-            try:
-                detail = exc.read().decode("utf-8", "replace")[:700]
-            except Exception:
-                detail = ""
-            message = f"GitHub/сервер вернул HTTP {exc.code}: {exc.reason}. {detail}"
-            self.send_json(502, {"error": message})
-        except Exception as exc:
-            self.send_json(400, {"error": f"Ошибка: {exc}"})
+            path=urllib.parse.urlparse(self.path).path
+            length=int(self.headers.get("Content-Length","0"))
+            if length<1 or length>100000: raise ValueError("Некорректный размер запроса.")
+            data=json.loads(self.rfile.read(length).decode())
+            if path!="/search": self.send_json(404,{"error":"Неизвестный адрес."});return
+            query=str(data.get("query","RealRTCW")).strip()[:100]
+            kind=str(data.get("kind","all"))
+            if kind not in ("all","source","graphics","models","archives"): kind="all"
+            self.send_json(200,{"text":search_files(query,kind)})
+        except urllib.error.HTTPError as e:
+            try: detail=e.read().decode("utf-8","replace")[:500]
+            except: detail=str(e)
+            self.send_json(502,{"error":f"GitHub API HTTP {e.code}: {detail}"})
+        except Exception as e:
+            self.send_json(400,{"error":f"{type(e).__name__}: {e}"})
+    def log_message(self,fmt,*args): print("%s - %s"%(self.address_string(),fmt%args))
 
-    def log_message(self, fmt, *args):
-        print("%s - %s" % (self.address_string(), fmt % args))
-
-if __name__ == "__main__":
-    print(f"RealRTCW PK3 Analyzer listening on {HOST}:{PORT}")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+if __name__=="__main__":
+    print(f"RealRTCW Project Resource Finder listening on {HOST}:{PORT}")
+    ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
